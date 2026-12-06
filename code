@@ -1,0 +1,650 @@
+/**
+ * ============================================================================
+ * PROJECT: AI Voice Weather Assistant (BLE Selfie Remote Edition)
+ * TARGET MCU: ESP32 Dev Module (Select Partition: "Huge APP 3MB No OTA")
+ * ============================================================================
+ * 
+ * HARDWARE PIN MAPPING:
+ * - DHT11:        DATA -> GPIO 4
+ * - I2C Bus:      SDA  -> GPIO 21 | SCL -> GPIO 22 (BMP280 + DS1307 RTC)
+ * - DFPlayer:     RX   -> GPIO 17 (TX2 via 1k resistor) | TX -> GPIO 16 (RX2)
+ * - TRIGGER:      Bluetooth Selfie Remote (BLE HID 0x1812 Auto-Connect)
+ * ============================================================================
+ */
+
+#include <Arduino.h>
+#include <WiFi.h>
+#include <HTTPClient.h>
+#include <ArduinoJson.h>
+#include <Wire.h>
+#include <DHT.h>
+#include <Adafruit_BMP280.h>
+#include <RTClib.h>
+#include <DFRobotDFPlayerMini.h>
+#include <time.h>
+
+// ESP32 BLE Libraries
+#include <BLEDevice.h>
+#include <BLEUtils.h>
+#include <BLEScan.h>
+#include <BLEAdvertisedDevice.h>
+#include <BLESecurity.h>
+
+// ========================== 1. USER CONFIGURATION ===========================
+const char* WIFI_SSID     = "YOUR_WIFI_NAME";      // Apna Wi-Fi naam likhein
+const char* WIFI_PASSWORD = "YOUR_WIFI_PASSWORD";  // Apna Wi-Fi password likhein
+
+const String LATITUDE  = "27.7052";
+const String LONGITUDE = "68.8574";
+
+// Pakistan Standard Time (UTC + 5 Hours = 18000 seconds)
+#define GMT_OFFSET_SEC        18000
+#define DAYLIGHT_OFFSET_SEC   0
+#define FORCE_SET_RTC_ON_BOOT false   // Time pehle se set ho chuka hai toh false rakhein
+
+// Agar 0021.mp3 se 0099.mp3 tak direct files SD card mein hain toh 'true' karein
+#define USE_DIRECT_1_TO_100   false
+
+// Audio & Button Click Timing Settings
+#define SPEAKER_VOLUME        26      // 0 se 30 tak
+#define CLICK_DEBOUNCE_MS     180     // Ek click ke multiple signals ko filter karne ka waqt
+#define MULTI_CLICK_WAIT_MS   650     // 1-Click vs 2-Click ginti poori karne ka waqt (0.65 sec)
+
+// ========================== 2. PIN DEFINITIONS ==============================
+#define DHT_PIN       4
+#define DHT_TYPE      DHT11
+
+#define I2C_SDA       21
+#define I2C_SCL       22
+
+#define DF_RX_PIN     16   // Connects to DFPlayer TX
+#define DF_TX_PIN     17   // Connects to DFPlayer RX (with 1k Ohm resistor)
+
+// ========================== 3. AUDIO FILE ID MAP ============================
+#define SND_ZERO              101
+#define SND_HUNDRED           100
+#define SND_NINE_HUNDRED      102
+#define SND_ONE_THOUSAND      103
+
+#define SND_SALAM_GREETING    201  // "Assalam-o-Alaikum, kya haal hai aap ka... andaze par ya online?"
+#define SND_ONLINE_ACTIVE     202  // "Abhi Online Mode active hai..."
+#define SND_NET_FAIL_FALLBACK 203  // "Arre, internet toh kaam nahi kar raha! Apne andaze par batati hun..."
+#define SND_OFFLINE_INTRO     204  // "Mere andaze aur sensors ke mutabiq..."
+#define SND_ONLINE_INTRO      205  // "Online weather report ke mutabiq bahar..."
+#define SND_SYSTEM_READY      207  // "System start ho chuka hai..."
+#define SND_SENSOR_ERROR      208  // "Sensors mein kuch error aa raha hai..."
+
+#define SND_TEMP_IS           301  // "Abhi temperature hai..."
+#define SND_DEG_CELSIUS       302  // "Degree Celsius."
+#define SND_HUMIDITY_IS       303  // "Aur humidity hai..."
+#define SND_PERCENT           304  // "Percent."
+#define SND_PRESSURE_IS       305  // "Jabke atmospheric pressure hai..."
+#define SND_HECTOPASCAL       306  // "Hectopascal."
+#define SND_TIME_IS           307  // "Abhi time hua hai..."
+#define SND_BAJ_KAR           308  // "Baj kar..."
+#define SND_MINUTE            309  // "Minute."
+#define SND_HOT_WEATHER_TIP   310  // "Mausam kaafi garm hai, paani zyada piyein."
+#define SND_NICE_WEATHER_TIP  311  // "Aaj mausam bohot khushgawar hai."
+
+// ========================== 4. GLOBAL OBJECTS ===============================
+HardwareSerial dfSerial(2);
+DFRobotDFPlayerMini dfPlayer;
+DHT dht(DHT_PIN, DHT_TYPE);
+Adafruit_BMP280 bmp;
+RTC_DS1307 rtc;
+
+bool bmpAvailable = false;
+bool rtcAvailable = false;
+
+// BLE Selfie Remote Variables
+static BLEUUID hidServiceUUID((uint16_t)0x1812); // Standard BLE HID Service for Selfie Remotes
+static BLEAdvertisedDevice* targetRemote = nullptr;
+static BLEClient* pBLEClient = nullptr;
+
+volatile bool doConnectRemote    = false;
+volatile bool isRemoteConnected  = false;
+volatile bool playSalamOnConnect = false;
+
+volatile int      clickCount       = 0;
+volatile uint32_t lastClickTime    = 0;
+volatile uint32_t lastRawPressTime = 0;
+uint32_t lastBLEScanTime           = 0;
+
+struct WeatherData {
+  int temperature;
+  int humidity;
+  int pressure;
+  bool valid;
+};
+
+// ========================== 5. FUNCTION PROTOTYPES ==========================
+void initBLESelfieHunter();
+bool connectToSelfieRemote();
+void syncTimeWithNTPAndRTC();
+void getCurrentHourMinute(int &hour12, int &minute);
+void playTrackAndWait(uint16_t trackNumber, bool fastStitch = false, uint32_t maxWaitMs = 25000);
+void speakNumber(int num);
+void speakTime();
+void speakWeatherReport(WeatherData data, bool isOnline);
+WeatherData getOfflineSensorData();
+WeatherData getOnlineWeatherData();
+
+// ============================================================================
+//                     BLE SELFIE REMOTE CALLBACKS & ENGINE
+// ============================================================================
+
+/**
+ * Jab Selfie Remote ka button dabaya jata hai toh yeh function trigger hota hai
+ */
+static void hidNotifyCallback(BLERemoteCharacteristic* pCharacteristic, uint8_t* pData, size_t length, bool isNotify) {
+  // Check karein ke button Press hua hai ya Release (Release par saare bytes 0 hote hain)
+  bool isKeyPressed = false;
+  for (size_t i = 0; i < length; i++) {
+    if (pData[i] != 0) {
+      isKeyPressed = true;
+      break;
+    }
+  }
+
+  if (isKeyPressed) {
+    uint32_t now = millis();
+    // Debounce: Ek press par aane wale multiple HID packets ko 1 click maanein
+    if (now - lastRawPressTime > CLICK_DEBOUNCE_MS) {
+      clickCount++;
+      lastClickTime = now;
+      lastRawPressTime = now;
+      Serial.printf("[REMOTE CLICK] Button Pressed! (Current Count: %d)\n", clickCount);
+    }
+  }
+}
+
+class RemoteClientCallback : public BLEClientCallbacks {
+  void onConnect(BLEClient* pclient) override {
+    Serial.println("[BLE] Selfie Remote Connected!");
+  }
+
+  void onDisconnect(BLEClient* pclient) override {
+    isRemoteConnected = false;
+    Serial.println("[BLE] Selfie Remote Disconnected (Turned OFF). Waiting for it to turn ON again...");
+  }
+};
+
+class SelfieAdvertisedCallback : public BLEAdvertisedDeviceCallbacks {
+  void onResult(BLEAdvertisedDevice advertisedDevice) override {
+    // Har Selfie Remote mein 0x1812 (HID Service) ya "Shutter" naam hota hai
+    bool isSelfieRemote = false;
+
+    if (advertisedDevice.haveServiceUUID() && advertisedDevice.isAdvertisingService(hidServiceUUID)) {
+      isSelfieRemote = true;
+    } else if (advertisedDevice.haveName()) {
+      String devName = String(advertisedDevice.getName().c_str());
+      if (devName.indexOf("Shutter") >= 0 || devName.indexOf("Selfie") >= 0 || devName.indexOf("Remote") >= 0) {
+        isSelfieRemote = true;
+      }
+    }
+
+    if (isSelfieRemote) {
+      Serial.printf("[BLE FOUND] Selfie Remote Mil Gaya: %s\n", advertisedDevice.toString().c_str());
+      BLEDevice::getScan()->stop();
+      if (targetRemote != nullptr) {
+        delete targetRemote;
+      }
+      targetRemote = new BLEAdvertisedDevice(advertisedDevice);
+      doConnectRemote = true;
+    }
+  }
+};
+
+void initBLESelfieHunter() {
+  BLEDevice::init("ESP32-Weather-AI");
+
+  // Selfie remotes ko connect hone ke liye basic bonding security chahiye hoti hai
+  BLESecurity *pSecurity = new BLESecurity();
+  pSecurity->setAuthenticationMode(ESP_LE_AUTH_BOND);
+  pSecurity->setCapability(ESP_IO_CAP_NONE);
+  pSecurity->setInitEncryptionKey(ESP_BLE_ENC_KEY_MASK | ESP_BLE_ID_KEY_MASK);
+
+  BLEScan* pBLEScan = BLEDevice::getScan();
+  pBLEScan->setAdvertisedDeviceCallbacks(new SelfieAdvertisedCallback());
+  pBLEScan->setInterval(1349);
+  pBLEScan->setWindow(449);
+  pBLEScan->setActiveScan(true);
+}
+
+bool connectToSelfieRemote() {
+  if (targetRemote == nullptr) return false;
+
+  Serial.printf("[BLE] Connecting to Selfie Remote (%s)...\n", targetRemote->getAddress().toString().c_str());
+
+  if (pBLEClient == nullptr) {
+    pBLEClient = BLEDevice::createClient();
+    pBLEClient->setClientCallbacks(new RemoteClientCallback());
+  }
+
+  if (!pBLEClient->connect(targetRemote)) {
+    Serial.println("[BLE ERR] Connection failed!");
+    return false;
+  }
+
+  BLERemoteService* pRemoteService = pBLEClient->getService(hidServiceUUID);
+  if (pRemoteService == nullptr) {
+    Serial.println("[BLE ERR] HID Service (0x1812) nahi mili!");
+    pBLEClient->disconnect();
+    return false;
+  }
+
+  // Subscribe to all HID Report characteristics (0x2A4D) so button presses are captured
+  std::map<uint16_t, BLERemoteCharacteristic*>* charMap = pRemoteService->getCharacteristicsByHandle();
+  int subscribedCount = 0;
+  for (auto const& entry : *charMap) {
+    BLERemoteCharacteristic* pChar = entry.second;
+    if (pChar->canNotify()) {
+      pChar->registerForNotify(hidNotifyCallback);
+      subscribedCount++;
+    }
+  }
+
+  Serial.printf("[BLE OK] Selfie Remote Ready! (Subscribed to %d button channels)\n", subscribedCount);
+  isRemoteConnected = true;
+  playSalamOnConnect = true; // Connect hote hi Salam (0201.mp3) bolne ka signal
+  return true;
+}
+
+// ============================================================================
+//                                  SETUP
+// ============================================================================
+void setup() {
+  Serial.begin(115200);
+  delay(500);
+  Serial.println("\n==========================================");
+  Serial.println("   AI WEATHER ASSISTANT (SELFIE REMOTE)   ");
+  Serial.println("==========================================");
+
+  randomSeed(esp_random());
+
+  // 1. Initialize I2C & Sensors
+  Wire.begin(I2C_SDA, I2C_SCL);
+  dht.begin();
+
+  if (bmp.begin(0x76)) {
+    bmpAvailable = true;
+    Serial.println("[OK] BMP280 found at 0x76");
+  } else if (bmp.begin(0x77)) {
+    bmpAvailable = true;
+    Serial.println("[OK] BMP280 found at 0x77");
+  } else {
+    Serial.println("[WARN] BMP280 not detected!");
+  }
+
+  // 2. Initialize DS1307 RTC
+  DateTime compileTime(F(__DATE__), F(__TIME__));
+  if (rtc.begin()) {
+    rtcAvailable = true;
+    DateTime now = rtc.now();
+    if (!rtc.isrunning() || now.year() < 2025 || FORCE_SET_RTC_ON_BOOT) {
+      rtc.adjust(compileTime);
+    }
+    Serial.println("[OK] DS1307 RTC Initialized");
+  }
+
+  // 3. Initialize DFPlayer Mini
+  dfSerial.begin(9600, SERIAL_8N1, DF_RX_PIN, DF_TX_PIN);
+  if (!dfPlayer.begin(dfSerial)) {
+    Serial.println("[ERROR] DFPlayer Mini failed!");
+  } else {
+    Serial.println("[OK] DFPlayer Mini Online");
+    dfPlayer.setTimeOut(300);
+    dfPlayer.volume(SPEAKER_VOLUME);
+    dfPlayer.EQ(DFPLAYER_EQ_NORMAL);
+    dfPlayer.outputDevice(DFPLAYER_DEVICE_SD);
+  }
+
+  // 4. Connect to Wi-Fi
+  Serial.printf("[INFO] Connecting to Wi-Fi: %s ", WIFI_SSID);
+  WiFi.mode(WIFI_STA);
+  WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
+  uint32_t wifiStart = millis();
+  while (WiFi.status() != WL_CONNECTED && (millis() - wifiStart < 8000)) {
+    delay(400);
+    Serial.print(".");
+  }
+  Serial.println();
+
+  if (WiFi.status() == WL_CONNECTED) {
+    Serial.print("[OK] Wi-Fi Connected! IP: ");
+    Serial.println(WiFi.localIP());
+    syncTimeWithNTPAndRTC();
+  } else {
+    Serial.println("[INFO] Wi-Fi Offline. Will fallback to local sensors.");
+  }
+
+  // 5. Initialize BLE Selfie Remote Scanner
+  initBLESelfieHunter();
+  playTrackAndWait(SND_SYSTEM_READY);
+
+  Serial.println("\n[READY] Apna Bluetooth Selfie Remote ON karein...");
+}
+
+// ============================================================================
+//                                MAIN LOOP
+// ============================================================================
+void loop() {
+  // 1. Agar Remote mil gaya hai toh connect karein
+  if (doConnectRemote) {
+    doConnectRemote = false;
+    connectToSelfieRemote();
+  }
+
+  // 2. Jaise hi Remote Connect ho -> Pehle Poora Salam aur Sawal bolein (0201.mp3)
+  if (playSalamOnConnect) {
+    playSalamOnConnect = false;
+    Serial.println("\n[GREETING] Remote connected! Playing Salam & Mode Question (0201.mp3)...");
+    playTrackAndWait(SND_SALAM_GREETING);
+    
+    // Salam ke dauran agar ghalti se button daba ho toh counter zero kar dein
+    clickCount = 0;
+    Serial.println(">>> AB CLICK KAREIN: [1 Click = Online] | [2 Clicks = Mere Andaze Par (Offline)] <<<");
+  }
+
+  // 3. Agar Remote abhi tak connect nahi hai (OFF hai), toh har 3 second baad scan karein
+  if (!isRemoteConnected && !doConnectRemote) {
+    if (millis() - lastBLEScanTime > 3000) {
+      lastBLEScanTime = millis();
+      BLEScan* pScan = BLEDevice::getScan();
+      pScan->start(2, false); // 2-second scan for selfie remote
+      pScan->clearResults();
+    }
+  }
+
+  // 4. Button Clicks Check Karein (1 Click vs 2 Clicks)
+  if (clickCount > 0 && (millis() - lastClickTime > MULTI_CLICK_WAIT_MS)) {
+    int finalClicks = clickCount;
+    clickCount = 0; // Reset counter
+
+    Serial.printf("\n[ACTION] User ne %d baar click kiya!\n", finalClicks);
+
+    if (finalClicks == 1) {
+      // ==================== 1 CLICK: ONLINE MODE ====================
+      Serial.println("[MODE] 1 Click -> ONLINE WEATHER SELECTED");
+      speakTime();
+
+      if (WiFi.status() == WL_CONNECTED) {
+        WeatherData onlineData = getOnlineWeatherData();
+        if (onlineData.valid) {
+          speakWeatherReport(onlineData, true);
+        } else {
+          // Internet API fail ho gayi -> Fallback to Andaza (Sensors)
+          Serial.println("[FALLBACK] Internet API kaam nahi kar rahi! Playing 0203.mp3...");
+          playTrackAndWait(SND_NET_FAIL_FALLBACK);
+          WeatherData offlineData = getOfflineSensorData();
+          speakWeatherReport(offlineData, false);
+        }
+      } else {
+        // Wi-Fi band hai -> "Arre internet toh kaam nahi kar raha, apne andaze par batati hun"
+        Serial.println("[FALLBACK] Wi-Fi band hai! Playing 0203.mp3 & reading sensors...");
+        playTrackAndWait(SND_NET_FAIL_FALLBACK);
+        WeatherData offlineData = getOfflineSensorData();
+        speakWeatherReport(offlineData, false);
+      }
+
+      uint16_t randomLoveLine = random(401, 405);
+      playTrackAndWait(randomLoveLine);
+
+    } else if (finalClicks == 2) {
+      // ==================== 2 CLICKS: OFFLINE (ANDAZA) MODE ====================
+      Serial.println("[MODE] 2 Clicks -> OFFLINE (MERE ANDAZE PAR) SELECTED");
+      speakTime();
+
+      WeatherData offlineData = getOfflineSensorData();
+      speakWeatherReport(offlineData, false);
+
+      uint16_t randomLoveLine = random(401, 405);
+      playTrackAndWait(randomLoveLine);
+
+    } else if (finalClicks >= 3) {
+      // ==================== 3 CLICKS: SALAM DUBARA SUNEIN ====================
+      Serial.println("[MODE] 3 Clicks -> Playing Salam Greeting Again!");
+      playTrackAndWait(SND_SALAM_GREETING);
+    }
+
+    // Audio khatam hone ke baad stray clicks clear karein
+    clickCount = 0;
+    Serial.println("\n>>> READY: [1 Click = Online] | [2 Clicks = Mere Andaze Par] <<<");
+  }
+
+  delay(20);
+}
+
+// ============================================================================
+//                     RTC & INTERNET NTP TIME ENGINE
+// ============================================================================
+
+void syncTimeWithNTPAndRTC() {
+  configTime(GMT_OFFSET_SEC, DAYLIGHT_OFFSET_SEC, "pool.ntp.org", "time.nist.gov");
+  struct tm timeinfo;
+  if (getLocalTime(&timeinfo, 4000)) {
+    if (rtcAvailable) {
+      rtc.adjust(DateTime(timeinfo.tm_year + 1900, timeinfo.tm_mon + 1, timeinfo.tm_mday,
+                          timeinfo.tm_hour, timeinfo.tm_min, timeinfo.tm_sec));
+      Serial.println("[RTC] DS1307 synced with Pakistan Standard Time!");
+    }
+  }
+}
+
+void getCurrentHourMinute(int &hour12, int &minute) {
+  int rawHour = 12;
+  minute = 0;
+
+  if (rtcAvailable) {
+    DateTime now = rtc.now();
+    if (now.hour() <= 23 && now.minute() <= 59) {
+      rawHour = now.hour();
+      minute  = now.minute();
+    }
+  } else {
+    struct tm timeinfo;
+    if (getLocalTime(&timeinfo, 50)) {
+      rawHour = timeinfo.tm_hour;
+      minute  = timeinfo.tm_min;
+    }
+  }
+
+  hour12 = rawHour % 12;
+  if (hour12 == 0) hour12 = 12;
+}
+
+void speakTime() {
+  int hour12 = 12, minute = 0;
+  getCurrentHourMinute(hour12, minute);
+
+  playTrackAndWait(SND_TIME_IS, true);
+  speakNumber(hour12);
+  playTrackAndWait(SND_BAJ_KAR, true);
+  speakNumber(minute);
+  playTrackAndWait(SND_MINUTE);
+}
+
+// ============================================================================
+//                ZERO-GAP AUDIO STITCHING & NUMBER ENGINE
+// ============================================================================
+
+void playTrackAndWait(uint16_t trackNumber, bool fastStitch, uint32_t maxWaitMs) {
+  Serial.printf("[AUDIO] Playing Track: %04d.mp3\n", trackNumber);
+  
+  while (dfPlayer.available()) {
+    dfPlayer.readType();
+    dfPlayer.read();
+  }
+
+  dfPlayer.playMp3Folder(trackNumber);
+  delay(fastStitch ? 45 : 110);
+
+  uint32_t startWait = millis();
+  while (millis() - startWait < maxWaitMs) {
+    if (dfPlayer.available()) {
+      uint8_t type = dfPlayer.readType();
+      int value = dfPlayer.read();
+      if (type == DFPlayerPlayFinished) {
+        break;
+      }
+      if (type == DFPlayerError) {
+        Serial.printf("[DF_ERR] Error code: %d on track %04d\n", value, trackNumber);
+        break;
+      }
+    }
+    delay(5);
+  }
+
+  if (!fastStitch) {
+    delay(25);
+  }
+}
+
+void speakNumber(int num) {
+  if (num < 0) num = abs(num);
+
+  if (num == 0) {
+    playTrackAndWait(SND_ZERO, true);
+    return;
+  }
+
+  if (num >= 1000 && num < 1100) {
+    playTrackAndWait(SND_ONE_THOUSAND, true);
+    int remainder = num % 1000;
+    if (remainder > 0) speakNumber(remainder);
+    return;
+  }
+
+  if (num >= 900 && num < 1000) {
+    playTrackAndWait(SND_NINE_HUNDRED, true);
+    int remainder = num % 100;
+    if (remainder > 0) speakNumber(remainder);
+    return;
+  }
+
+  if (num >= 100) {
+    playTrackAndWait(SND_HUNDRED, true);
+    int remainder = num % 100;
+    if (remainder > 0) speakNumber(remainder);
+    return;
+  }
+
+#if USE_DIRECT_1_TO_100
+  playTrackAndWait(num, true);
+#else
+  if (num <= 20) {
+    playTrackAndWait(num, true);
+    return;
+  }
+  int tens = (num / 10) * 10;
+  int units = num % 10;
+  playTrackAndWait(tens, true);
+  if (units > 0) {
+    playTrackAndWait(units, true);
+  }
+#endif
+}
+
+void speakWeatherReport(WeatherData data, bool isOnline) {
+  if (!data.valid) {
+    playTrackAndWait(SND_SENSOR_ERROR);
+    return;
+  }
+
+  if (isOnline) {
+    playTrackAndWait(SND_ONLINE_INTRO);
+  } else {
+    playTrackAndWait(SND_OFFLINE_INTRO);
+  }
+
+  playTrackAndWait(SND_TEMP_IS, true);
+  speakNumber(data.temperature);
+  playTrackAndWait(SND_DEG_CELSIUS);
+
+  playTrackAndWait(SND_HUMIDITY_IS, true);
+  speakNumber(data.humidity);
+  playTrackAndWait(SND_PERCENT);
+
+  if (data.pressure > 0) {
+    playTrackAndWait(SND_PRESSURE_IS, true);
+    speakNumber(data.pressure);
+    playTrackAndWait(SND_HECTOPASCAL);
+  }
+
+  if (data.temperature >= 35) {
+    playTrackAndWait(SND_HOT_WEATHER_TIP);
+  } else {
+    playTrackAndWait(SND_NICE_WEATHER_TIP);
+  }
+}
+
+// ============================================================================
+//                     SENSOR & ONLINE API ACQUISITION
+// ============================================================================
+
+WeatherData getOfflineSensorData() {
+  WeatherData data = {0, 0, 0, false};
+
+  float dhtTemp = dht.readTemperature();
+  float dhtHum  = dht.readHumidity();
+  float bmpTemp = NAN;
+  float bmpPres = NAN;
+
+  if (bmpAvailable) {
+    bmpTemp = bmp.readTemperature();
+    bmpPres = bmp.readPressure() / 100.0F;
+  }
+
+  if (!isnan(bmpTemp)) {
+    data.temperature = round(bmpTemp);
+    data.valid = true;
+  } else if (!isnan(dhtTemp)) {
+    data.temperature = round(dhtTemp);
+    data.valid = true;
+  }
+
+  if (!isnan(dhtHum)) {
+    data.humidity = round(dhtHum);
+    data.valid = true;
+  }
+
+  if (!isnan(bmpPres) && bmpPres > 800 && bmpPres < 1150) {
+    data.pressure = round(bmpPres);
+  } else {
+    data.pressure = 1013;
+  }
+
+  Serial.printf("[ANDAZA / SENSORS] Temp: %dC | Hum: %d%% | Pres: %d hPa\n",
+                data.temperature, data.humidity, data.pressure);
+  return data;
+}
+
+WeatherData getOnlineWeatherData() {
+  WeatherData data = {0, 0, 0, false};
+  if (WiFi.status() != WL_CONNECTED) return data;
+
+  HTTPClient http;
+  String url = "http://api.open-meteo.com/v1/forecast?latitude=" + LATITUDE +
+               "&longitude=" + LONGITUDE +
+               "&current=temperature_2m,relative_humidity_2m,surface_pressure";
+
+  Serial.println("[HTTP] Fetching live weather from Open-Meteo...");
+  http.begin(url);
+  http.setTimeout(5000);
+
+  int httpCode = http.GET();
+  if (httpCode == HTTP_CODE_OK) {
+    String payload = http.getString();
+    JsonDocument doc;
+    if (!deserializeJson(doc, payload)) {
+      data.temperature = round((float)doc["current"]["temperature_2m"]);
+      data.humidity    = (int)doc["current"]["relative_humidity_2m"];
+      data.pressure    = round((float)doc["current"]["surface_pressure"]);
+      data.valid       = true;
+      Serial.printf("[ONLINE API] Temp: %dC | Hum: %d%% | Pres: %d hPa\n",
+                    data.temperature, data.humidity, data.pressure);
+    }
+  }
+  http.end();
+  return data;
+}
